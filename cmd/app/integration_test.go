@@ -82,6 +82,11 @@ func (e *env) peers(extraA ...string) []wgtypes.PeerConfig {
 // createWg creates the interface with two peers. A has 10.200.0.0/24 and fd00:200::/64 for its
 // gateways, B has 10.201.0.0/24 and 10.99.0.0/24. The extra prefixes are set before the syncer starts.
 func (e *env) createWg(extraA ...string) netlink.Link {
+	e.t.Helper()
+	return e.createWgWith(e.peers(extraA...))
+}
+
+func (e *env) createWgWith(peers []wgtypes.PeerConfig) netlink.Link {
 	t := e.t
 	t.Helper()
 
@@ -92,7 +97,7 @@ func (e *env) createWg(extraA ...string) netlink.Link {
 	check(t, e.client.ConfigureDevice(wgName, wgtypes.Config{
 		PrivateKey:   &e.priv,
 		ReplacePeers: true,
-		Peers:        e.peers(extraA...),
+		Peers:        peers,
 	}))
 
 	for _, addr := range []string{"10.200.0.254/24", "10.201.0.254/24", "fd00:200::254/64"} {
@@ -558,7 +563,7 @@ func TestRemoveDoesNotInterruptTraffic(t *testing.T) {
 		}}))
 		check(t, s.commit(reconcile.Plan{Changes: []reconcile.Change{
 			{Peer: e.keyA, Remove: []netip.Prefix{netip.MustParsePrefix(unrelated)}},
-		}}, nil))
+		}}, nil, true))
 	}
 	stop.Store(true)
 	<-finished
@@ -717,4 +722,74 @@ func TestUnresolvedRouteIsRetriedWithBackoff(t *testing.T) {
 	if reads := counted.reads.Load(); reads < 4 || reads > 6 {
 		t.Errorf("synced %d times in 6s, want about 5", reads)
 	}
+}
+
+// Without peers there is nothing to take over, so the start lasts until there are some.
+func TestPrefixesOfPeersSetLaterAreTakenOver(t *testing.T) {
+	client, err := wgctrl.New()
+	check(t, err)
+	t.Cleanup(func() { client.Close() })
+	e := &env{t: t, client: client, priv: mustKey(t), keyA: mustKey(t).PublicKey(), keyB: mustKey(t).PublicKey()}
+
+	const listed, unlisted, later = "203.0.113.0/24", "198.18.0.0/24", "192.0.2.0/24"
+	a := []string{"10.200.0.0/24", "fd00:200::/64"}
+	b := []string{"10.201.0.0/24", "10.99.0.0/24"}
+
+	var link netlink.Link
+	t.Cleanup(func() { check(t, netlink.LinkDel(link)) })
+	create := func() {
+		link = e.createWgWith(nil)
+		for _, dst := range []string{listed, unlisted} {
+			check(t, netlink.RouteAdd(e.route(link, dst, "10.200.0.1", 0)))
+		}
+	}
+	takeOver := func(t *testing.T) {
+		e.t = t
+		time.Sleep(time.Second) // synced without peers by now
+		check(t, client.ConfigureDevice(wgName, wgtypes.Config{Peers: e.peers(listed)}))
+		// The prefix which was not listed shows that there was a sync with the peers
+		e.expect("peers set", append([]string{listed, unlisted}, a...), b)
+
+		check(t, netlink.RouteDel(e.route(link, listed, "10.200.0.1", 0)))
+		e.expect("route gone", append([]string{unlisted}, a...), b)
+	}
+
+	create()
+	counted := &countedReads{wireguard: client}
+	s := newSyncer(wgName, FilterOptions{Table: -1, Protocol: -1}, make(reconcile.Set), counted)
+
+	// No second pass without peers, it would repeat until there are some
+	synced := make(chan error, 1)
+	go func() { synced <- s.reconcile() }()
+	select {
+	case err := <-synced:
+		check(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sync without peers does not return")
+	}
+	if reads := counted.reads.Load(); reads != 1 {
+		t.Errorf("read the interface %d times, want once", reads)
+	}
+
+	startRun(t, s)
+	t.Run("at the start", takeOver)
+
+	t.Run("after the interface is recreated", func(t *testing.T) {
+		e.t = t
+		check(t, netlink.LinkDel(link))
+		create()
+		takeOver(t)
+	})
+
+	t.Run("but not once there were peers", func(t *testing.T) {
+		e.t = t
+		check(t, client.ConfigureDevice(wgName, wgtypes.Config{Peers: e.peers(later)}))
+		check(t, netlink.RouteAdd(e.route(link, later, "10.200.0.1", 0)))
+		check(t, netlink.RouteAdd(e.route(link, listed, "10.200.0.1", 0)))
+		e.expect("routes added", append([]string{later, listed, unlisted}, a...), b)
+
+		check(t, netlink.RouteDel(e.route(link, later, "10.200.0.1", 0)))
+		check(t, netlink.RouteDel(e.route(link, listed, "10.200.0.1", 0)))
+		e.expect("routes gone", append([]string{later, unlisted}, a...), b)
+	})
 }

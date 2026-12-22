@@ -254,7 +254,7 @@ func TestCommitStartsEvenIfApplyFails(t *testing.T) {
 	err := s.commit(reconcile.Plan{
 		Changes: []reconcile.Change{{Peer: keyA, Add: []netip.Prefix{prefix}}},
 		Managed: reconcile.Set{prefix: {}},
-	}, nil)
+	}, nil, true)
 	if err == nil {
 		t.Fatal("want the error of the write")
 	}
@@ -285,7 +285,7 @@ func TestCommitReportsNotesOnce(t *testing.T) {
 	notes := skippedWarnings([]netip.Prefix{netip.MustParsePrefix("::ffff:10.0.0.0/104")})
 
 	for range 2 {
-		if err := s.commit(reconcile.Plan{Managed: make(reconcile.Set)}, notes); err != nil {
+		if err := s.commit(reconcile.Plan{Managed: make(reconcile.Set)}, notes, true); err != nil {
 			t.Fatal(err)
 		}
 		if _, remembered := s.warned[notes[0]]; !remembered {

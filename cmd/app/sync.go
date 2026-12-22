@@ -44,8 +44,9 @@ type syncer struct {
 	// never removed. It is kept in memory only.
 	managed reconcile.Set
 
-	// started is set once a reconcile of the interface got as far as planning, also
-	// if writing failed. Until then the prefixes present already are taken over if a route backs them.
+	// started is set once a reconcile of the interface got as far as planning with at
+	// least one peer, also if writing failed. Until then the prefixes present already
+	// are taken over if a route backs them.
 	started bool
 
 	// unresolved is set if the last reconcile left routes without a peer for their gateway
@@ -98,23 +99,27 @@ func (s *syncer) reconcile() error {
 
 	// At the start, prefixes with a route are left out as gateway prefixes. The ones
 	// not taken over count in a second pass, which also reports what is still unresolved.
-	again := startup && len(plan.Unresolved) > 0
+	// Without peers the start goes on, so a second pass would repeat without end.
+	hasPeers := len(device.Peers) > 0
+	again := startup && hasPeers && len(plan.Unresolved) > 0
 	s.unresolved = len(plan.Unresolved) > 0
 	if again {
 		plan.Unresolved = nil
 	}
-	if err := s.commit(plan, skippedWarnings(skipped)); err != nil || !again {
+	if err := s.commit(plan, skippedWarnings(skipped), hasPeers); err != nil || !again {
 		return err
 	}
 	return s.reconcile()
 }
 
 // commit applies the plan and takes over the resulting state. The notes are
-// warnings about what was left out before the plan.
-func (s *syncer) commit(plan reconcile.Plan, notes []string) error {
-	// From here on prefixes that are present are not taken over anymore, also when
-	// applying fails: the managed set below covers what the plan took over.
-	s.started = true
+// warnings about what was left out before the plan. hasPeers says whether the plan
+// was made for an interface with peers.
+func (s *syncer) commit(plan reconcile.Plan, notes []string, hasPeers bool) error {
+	// Once there were peers, prefixes that are present are not taken over anymore, also
+	// when applying fails: the managed set below covers what the plan took over.
+	// Without peers there was nothing to take over yet.
+	s.started = s.started || hasPeers
 
 	err := s.apply(plan)
 	s.warn(slices.Concat(notes, warnings(plan)))
