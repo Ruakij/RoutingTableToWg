@@ -84,14 +84,25 @@ func (s *syncer) reconcile() error {
 	}
 
 	routes, skipped := toRoutes(routeList)
+	startup := !s.started
 	plan := reconcile.Compute(reconcile.Input{
 		Routes:    routes,
 		Peers:     toPeers(device),
 		Managed:   s.managed,
 		Protected: s.protected,
-		Startup:   !s.started,
+		Startup:   startup,
 	})
-	return s.commit(plan, skippedWarnings(skipped))
+
+	// At the start, prefixes with a route are left out as gateway prefixes. The ones
+	// not taken over count in a second pass, which also reports what is still unresolved.
+	again := startup && len(plan.Unresolved) > 0
+	if again {
+		plan.Unresolved = nil
+	}
+	if err := s.commit(plan, skippedWarnings(skipped)); err != nil || !again {
+		return err
+	}
+	return s.reconcile()
 }
 
 // commit applies the plan and takes over the resulting state. The notes are

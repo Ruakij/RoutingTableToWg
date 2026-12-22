@@ -499,3 +499,37 @@ func TestRemoveDoesNotInterruptTraffic(t *testing.T) {
 		t.Errorf("peer A has %d AllowedIPs, want %d", got, want)
 	}
 }
+
+// A default route on the interface leaves a manual 0.0.0.0/0 out as gateway prefix at the start,
+// as it may be taken over. It is not, so the first reconcile has to resolve the gateway with it.
+func TestStartupResolvesGatewayCoveredByDefaultRoute(t *testing.T) {
+	client, err := wgctrl.New()
+	check(t, err)
+	t.Cleanup(func() { client.Close() })
+	e := &env{t: t, client: client, priv: mustKey(t), keyA: mustKey(t).PublicKey(), keyB: mustKey(t).PublicKey()}
+
+	link := e.createWg("0.0.0.0/0")
+	t.Cleanup(func() { check(t, netlink.LinkDel(link)) })
+
+	// The namespace can have a default route of its own, so these get a higher metric
+	defaultRoute := e.route(link, "0.0.0.0/0", "10.50.0.1", 100)
+	other := e.route(link, "203.0.113.0/24", "10.50.0.1", 0)
+	for _, route := range []*netlink.Route{defaultRoute, other} {
+		route.Flags = int(netlink.FLAG_ONLINK)
+		check(t, netlink.RouteAdd(route))
+	}
+
+	s := newSyncer(wgName, FilterOptions{Table: -1, Protocol: -1}, make(reconcile.Set), client)
+	check(t, s.reconcile())
+	want := []string{"0.0.0.0/0", "10.200.0.0/24", "203.0.113.0/24", "fd00:200::/64"}
+	if got := e.allowed()[e.keyA]; !slices.Equal(got, want) {
+		t.Fatalf("after the start: got %v, want %v", got, want)
+	}
+
+	// The manual prefix is not managed, so it stays without the route
+	check(t, netlink.RouteDel(defaultRoute))
+	check(t, s.reconcile())
+	if got := e.allowed()[e.keyA]; !slices.Equal(got, want) {
+		t.Errorf("without the default route: got %v, want %v", got, want)
+	}
+}
