@@ -19,7 +19,6 @@ import (
 
 var envDefaults = map[string]string{
 	"INTERFACE": "wg0",
-	// "MANAGE_ALL": "true",
 
 	"FILTER_PROTOCOL": "-1",
 	"FILTER_TABLE":    "-1",
@@ -32,7 +31,6 @@ func main() {
 	envChecks.HandleDefaults(envDefaults)
 
 	iface := os.Getenv("INTERFACE")
-	// MANAGE_ALL = os.Getenv("MANAGE_ALL")
 
 	// Check if ip2Map has init-errors
 	for _, err := range ip2Map.Errors {
