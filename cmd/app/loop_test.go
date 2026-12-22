@@ -23,3 +23,13 @@ func TestBackoff(t *testing.T) {
 		t.Errorf("after reset: got %s, want %s", d, minBackoff)
 	}
 }
+
+// The forced receive buffer needs CAP_NET_ADMIN in the initial user namespace, which a
+// rootless container does not have. Subscribing has to work without it.
+func TestSubscribeRoutesWithoutPrivileges(t *testing.T) {
+	_, done, err := subscribeRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(done)
+}

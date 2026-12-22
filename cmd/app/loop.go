@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -34,6 +36,15 @@ func (b *backoff) reset() { *b = 0 }
 
 // subscribeRoutes subscribes to route updates. Closing done ends the subscription.
 func subscribeRoutes() (<-chan netlink.RouteUpdate, chan struct{}, error) {
+	updates, done, err := subscribeRoutesWith(true)
+	if errors.Is(err, unix.EPERM) {
+		// SO_RCVBUFFORCE needs CAP_NET_ADMIN in the initial user namespace, SO_RCVBUF does not
+		return subscribeRoutesWith(false)
+	}
+	return updates, done, err
+}
+
+func subscribeRoutesWith(forceBufferSize bool) (<-chan netlink.RouteUpdate, chan struct{}, error) {
 	updates := make(chan netlink.RouteUpdate, updatesQueueSize)
 	done := make(chan struct{})
 
@@ -46,7 +57,7 @@ func subscribeRoutes() (<-chan netlink.RouteUpdate, chan struct{}, error) {
 			}
 		},
 		ReceiveBufferSize:      subscribeBufferSize,
-		ReceiveBufferForceSize: true,
+		ReceiveBufferForceSize: forceBufferSize,
 	})
 	if err != nil {
 		close(done)
