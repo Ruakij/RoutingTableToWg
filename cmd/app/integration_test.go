@@ -1,7 +1,7 @@
 //go:build linux && integration
 
 // Needs root, the wireguard kernel module, the wg tool (wireguard-tools-wg on Alpine) and ip
-// of iproute2, BusyBox cannot handle nexthops. Run it in a privileged container:
+// of iproute2, BusyBox cannot handle nexthops. Run it in a container with NET_ADMIN:
 //
 //	go test -tags integration ./cmd/app
 package main

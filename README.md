@@ -81,7 +81,7 @@ services:
 
 ### 1.2.3. Without Docker
 
-Requires Go 1.27.4 or newer and Linux.
+Requires Go 1.27.5 or newer and Linux.
 
 Clone the Repository `git clone <URI>` and build the Program with `make build` (or `go build -o bin/routingtabletowg ./cmd/app`)
 
@@ -95,7 +95,7 @@ Enable the pre-commit hook (formatting, `go vet`, tests, `golangci-lint`) with `
 
 The program only builds for Linux; on other systems set `GOOS=linux` for `go vet` and `golangci-lint`.
 
-The integration test needs root, the Wireguard kernel module and the `wg` tool, e.g. in a privileged container: `docker run --privileged --rm -v "$PWD":/src -w /src golang:1.27-alpine sh -c "apk add --no-cache wireguard-tools-wg iproute2 && go test -tags integration ./cmd/app"`
+The integration test needs root, the Wireguard kernel module and the `wg` tool, e.g. in a container with `NET_ADMIN`: `docker run --cap-add NET_ADMIN --rm -v "$PWD":/src -w /src golang:1.27-alpine sh -c "apk add --no-cache wireguard-tools-wg iproute2 && go test -tags integration ./cmd/app"`
 
 CI runs on GitHub Actions. Pushing a tag like `1.2.3` publishes `ghcr.io/ruakij/routingtabletowg` for `linux/amd64`, `linux/arm64` and `linux/arm/v7` and creates a GitHub release.
 
@@ -108,7 +108,7 @@ CI runs on GitHub Actions. Pushing a tag like `1.2.3` publishes `ghcr.io/ruakij/
 A route is translated when
 
 - it is on the interface (`INTERFACE`) and passes `FILTER_PROTOCOL` and `FILTER_TABLE`. Without `FILTER_TABLE` the routes of all tables are used, not only the main table.
-- it has a single gateway. Routes without gateway (e.g. connected routes) and multipath routes are ignored.
+- it has a single gateway. Routes without gateway (e.g. connected routes, or IPv4 routes `via inet6`) and multipath routes are ignored.
 - its destination can be an AllowedIP. IPv4-mapped IPv6 prefixes such as `::ffff:10.0.0.0/104` cannot, so routes to them are ignored with a warning.
 - the gateway lies in the AllowedIPs of a Peer. If several Peers contain it, the one with the longest matching prefix is chosen, like Wireguard does.
 
