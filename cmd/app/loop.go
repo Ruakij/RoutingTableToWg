@@ -165,7 +165,8 @@ func nexthopLink(message syscall.NetlinkMessage) int {
 //   - after changes of the interface or of its nexthop objects, debounced,
 //   - every periodic if it is set,
 //   - after (re)subscribing, as updates may have been missed,
-//   - after a failure, with backoff.
+//   - after a failure, with backoff,
+//   - while routes are without a peer for their gateway, with backoff.
 func (s *syncer) run(ctx context.Context, periodic time.Duration) {
 	var ticks <-chan time.Time
 	if periodic > 0 {
@@ -184,7 +185,12 @@ func (s *syncer) run(ctx context.Context, periodic time.Duration) {
 		// armed: the work timer is running
 		dirty, recheck, armed = true, false, true
 
-		reconcileBackoff, subscribeBackoff backoff
+		reconcileBackoff, subscribeBackoff, peerBackoff backoff
+
+		// Changes of the peers send no event, so this is pending while routes wait for one
+		peerRetry <-chan time.Time
+		// index of the interface at the last successful reconcile
+		synced int
 	)
 	work := time.NewTimer(0)
 	resubscribe := time.NewTimer(0)
@@ -213,6 +219,12 @@ func (s *syncer) run(ctx context.Context, periodic time.Duration) {
 		resubscribe.Reset(delay)
 	}
 	changed := func(ours bool) {
+		// A returning interface does not wait for the rest of the backoff
+		if reconcileBackoff != 0 && s.ifindex == 0 && s.linkChanged() {
+			reconcileBackoff.reset()
+			work.Reset(debounce)
+			armed = true
+		}
 		if ours {
 			trigger()
 		} else {
@@ -252,6 +264,10 @@ func (s *syncer) run(ctx context.Context, periodic time.Duration) {
 			}
 			changed(index == 0 || index == s.ifindex)
 
+		case <-peerRetry:
+			peerRetry = nil
+			trigger()
+
 		case <-ticks:
 			logger.Info.Printf("Periodically syncing all routes")
 			trigger()
@@ -275,6 +291,17 @@ func (s *syncer) run(ctx context.Context, periodic time.Duration) {
 			}
 			dirty = false
 			reconcileBackoff.reset()
+
+			// A new interface usually gets its peers soon after it appears
+			if !s.unresolved || s.ifindex != synced {
+				peerRetry = nil
+				peerBackoff.reset()
+			}
+			synced = s.ifindex
+			// Syncs for other reasons do not postpone a pending retry
+			if s.unresolved && peerRetry == nil {
+				peerRetry = time.After(peerBackoff.next())
+			}
 		}
 	}
 }

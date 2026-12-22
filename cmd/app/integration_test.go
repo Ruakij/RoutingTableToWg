@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -71,6 +72,13 @@ func check(t *testing.T, err error) {
 	}
 }
 
+func (e *env) peers(extraA ...string) []wgtypes.PeerConfig {
+	return []wgtypes.PeerConfig{
+		{PublicKey: e.keyA, AllowedIPs: cidrs(append([]string{"10.200.0.0/24", "fd00:200::/64"}, extraA...)...)},
+		{PublicKey: e.keyB, AllowedIPs: cidrs("10.201.0.0/24", "10.99.0.0/24")},
+	}
+}
+
 // createWg creates the interface with two peers. A has 10.200.0.0/24 and fd00:200::/64 for its
 // gateways, B has 10.201.0.0/24 and 10.99.0.0/24. The extra prefixes are set before the syncer starts.
 func (e *env) createWg(extraA ...string) netlink.Link {
@@ -84,10 +92,7 @@ func (e *env) createWg(extraA ...string) netlink.Link {
 	check(t, e.client.ConfigureDevice(wgName, wgtypes.Config{
 		PrivateKey:   &e.priv,
 		ReplacePeers: true,
-		Peers: []wgtypes.PeerConfig{
-			{PublicKey: e.keyA, AllowedIPs: cidrs(append([]string{"10.200.0.0/24", "fd00:200::/64"}, extraA...)...)},
-			{PublicKey: e.keyB, AllowedIPs: cidrs("10.201.0.0/24", "10.99.0.0/24")},
-		},
+		Peers:        e.peers(extraA...),
 	}))
 
 	for _, addr := range []string{"10.200.0.254/24", "10.201.0.254/24", "fd00:200::254/64"} {
@@ -603,5 +608,113 @@ func TestStartupResolvesGatewayCoveredByDefaultRoute(t *testing.T) {
 	check(t, s.reconcile())
 	if got := e.allowed()[e.keyA]; !slices.Equal(got, want) {
 		t.Errorf("without the default route: got %v, want %v", got, want)
+	}
+}
+
+// A missing interface is retried with a growing delay, which its return must not have to wait out.
+func TestReturningInterfaceIsSyncedWithoutBackoff(t *testing.T) {
+	client, err := wgctrl.New()
+	check(t, err)
+	t.Cleanup(func() { client.Close() })
+	e := &env{t: t, client: client, priv: mustKey(t), keyA: mustKey(t).PublicKey(), keyB: mustKey(t).PublicKey()}
+
+	s := newSyncer(wgName, FilterOptions{Table: -1, Protocol: -1}, make(reconcile.Set), client)
+	ctx, cancel := context.WithCancel(t.Context())
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		s.run(ctx, 0)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+	})
+
+	// Tries fail after about 0s, 1s, 3s and 7s, the next one would be at 15s
+	time.Sleep(8 * time.Second)
+
+	link := e.createWg()
+	t.Cleanup(func() { check(t, netlink.LinkDel(link)) })
+	check(t, netlink.RouteAdd(e.route(link, "203.0.113.0/24", "10.200.0.1", 0)))
+
+	start := time.Now()
+	e.expect("synced", []string{"10.200.0.0/24", "203.0.113.0/24", "fd00:200::/64"}, []string{"10.201.0.0/24", "10.99.0.0/24"})
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("synced only after %s", took)
+	}
+}
+
+// startRun runs a syncer for the duration of the test.
+func startRun(t *testing.T, s *syncer) {
+	ctx, cancel := context.WithCancel(t.Context())
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		s.run(ctx, 0)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+	})
+}
+
+// The peers of an interface are set some time after it appears, without an event for it.
+func TestPeersSetAfterTheInterfaceAreSynced(t *testing.T) {
+	client, err := wgctrl.New()
+	check(t, err)
+	t.Cleanup(func() { client.Close() })
+	e := &env{t: t, client: client, priv: mustKey(t), keyA: mustKey(t).PublicKey(), keyB: mustKey(t).PublicKey()}
+
+	startRun(t, newSyncer(wgName, FilterOptions{Table: -1, Protocol: -1}, make(reconcile.Set), client))
+	time.Sleep(2 * time.Second)
+
+	var link netlink.Link
+	t.Cleanup(func() { check(t, netlink.LinkDel(link)) })
+
+	synced := []string{"10.200.0.0/24", "203.0.113.0/24", "fd00:200::/64"}
+	b := []string{"10.201.0.0/24", "10.99.0.0/24"}
+	appear := func(step string) {
+		link = e.createWg()
+		check(t, client.ConfigureDevice(wgName, wgtypes.Config{ReplacePeers: true}))
+		check(t, netlink.RouteAdd(e.route(link, "203.0.113.0/24", "10.200.0.1", 0)))
+		time.Sleep(2 * time.Second)
+		check(t, client.ConfigureDevice(wgName, wgtypes.Config{Peers: e.peers()}))
+		e.expect(step, synced, b)
+	}
+	appear("returned while the sync backs off")
+	check(t, netlink.LinkDel(link))
+	appear("recreated at once")
+}
+
+type countedReads struct {
+	wireguard
+	reads atomic.Int32
+}
+
+func (c *countedReads) Device(name string) (*wgtypes.Device, error) {
+	c.reads.Add(1)
+	return c.wireguard.Device(name)
+}
+
+// A gateway which never gets a peer must not be retried in a busy loop.
+func TestUnresolvedRouteIsRetriedWithBackoff(t *testing.T) {
+	client, err := wgctrl.New()
+	check(t, err)
+	t.Cleanup(func() { client.Close() })
+	e := &env{t: t, client: client, priv: mustKey(t), keyA: mustKey(t).PublicKey(), keyB: mustKey(t).PublicKey()}
+
+	link := e.createWg()
+	t.Cleanup(func() { check(t, netlink.LinkDel(link)) })
+	route := e.route(link, "203.0.113.0/24", "10.50.0.1", 0)
+	route.Flags = int(netlink.FLAG_ONLINK)
+	check(t, netlink.RouteAdd(route))
+
+	counted := &countedReads{wireguard: client}
+	startRun(t, newSyncer(wgName, FilterOptions{Table: -1, Protocol: -1}, make(reconcile.Set), counted))
+	time.Sleep(6 * time.Second)
+
+	// Two at the start, one after subscribing and the retries after about 1s and 3s
+	if reads := counted.reads.Load(); reads < 4 || reads > 6 {
+		t.Errorf("synced %d times in 6s, want about 5", reads)
 	}
 }

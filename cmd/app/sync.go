@@ -48,6 +48,9 @@ type syncer struct {
 	// if writing failed. Until then the prefixes present already are taken over if a route backs them.
 	started bool
 
+	// unresolved is set if the last reconcile left routes without a peer for their gateway
+	unresolved bool
+
 	// warned are the warnings logged for the current state, so they are not repeated
 	warned map[string]struct{}
 }
@@ -96,6 +99,7 @@ func (s *syncer) reconcile() error {
 	// At the start, prefixes with a route are left out as gateway prefixes. The ones
 	// not taken over count in a second pass, which also reports what is still unresolved.
 	again := startup && len(plan.Unresolved) > 0
+	s.unresolved = len(plan.Unresolved) > 0
 	if again {
 		plan.Unresolved = nil
 	}
