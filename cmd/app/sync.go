@@ -22,7 +22,7 @@ type wireguard interface {
 
 // syncer makes the AllowedIPs of the peers follow the routes of the interface.
 //
-// Routes only tell when to look. Every reconcile lists the routes and the
+// Route, link and nexthop updates only tell when to look. Every reconcile lists the routes and the
 // peers anew, so lost or reordered route updates cannot leave a stale state.
 // It is not safe for concurrent use, the run loop is the only caller.
 type syncer struct {
@@ -32,7 +32,7 @@ type syncer struct {
 	wg        wireguard
 
 	// subscribe is replaced in tests
-	subscribe func() (<-chan netlink.RouteUpdate, chan struct{}, error)
+	subscribe func() (<-chan netlink.RouteUpdate, <-chan int, chan struct{}, error)
 
 	// ifindex of the interface at the last reconcile, 0 if it did not exist
 	ifindex int
@@ -58,7 +58,7 @@ func newSyncer(iface string, filter FilterOptions, protected reconcile.Set, clie
 		filter:    filter,
 		protected: protected,
 		wg:        client,
-		subscribe: subscribeRoutes,
+		subscribe: subscribeChanges,
 		managed:   make(reconcile.Set),
 	}
 }

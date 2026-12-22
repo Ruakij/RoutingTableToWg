@@ -95,7 +95,7 @@ Enable the pre-commit hook (formatting, `go vet`, tests, `golangci-lint`) with `
 
 The program only builds for Linux; on other systems set `GOOS=linux` for `go vet` and `golangci-lint`.
 
-The integration test needs root, the Wireguard kernel module and the `wg` tool, e.g. in a privileged container: `docker run --privileged --rm -v "$PWD":/src -w /src golang:1.27-alpine sh -c "apk add --no-cache wireguard-tools-wg && go test -tags integration ./cmd/app"`
+The integration test needs root, the Wireguard kernel module and the `wg` tool, e.g. in a privileged container: `docker run --privileged --rm -v "$PWD":/src -w /src golang:1.27-alpine sh -c "apk add --no-cache wireguard-tools-wg iproute2 && go test -tags integration ./cmd/app"`
 
 CI runs on GitHub Actions. Pushing a tag like `1.2.3` publishes `ghcr.io/ruakij/routingtabletowg` for `linux/amd64`, `linux/arm64` and `linux/arm/v7` and creates a GitHub release.
 
@@ -123,7 +123,7 @@ If several routes have the same destination, the one with the lowest metric is u
 
 Route changes only trigger a sync, the state is always read anew. This makes the result independent of lost or reordered route changes.
 
-1. A sync starts on a change of a route of the interface or of a route replacing one of its destinations (changes within 250ms are combined), every `PERIODIC_SYNC` seconds, after (re)subscribing to route changes and after a failed sync.
+1. A sync starts on a change of a route of the interface or of a route replacing one of its destinations, on a change of the interface, of one of its nexthop objects or of a nexthop group, as these remove routes without telling (changes within 250ms are combined), every `PERIODIC_SYNC` seconds, after (re)subscribing to route changes and after a failed sync.
 2. The interface is looked up by name, so it may be recreated (it is then treated like a fresh start, see [2.3](#23-ownership-of-allowedips)). Its routes and the Peers are listed.
 3. Every destination gets the Peer of its route, see [2.1](#21-synced-routes).
 4. Missing prefixes are added to their Peer. Only the new prefixes are sent and Peers are never created, so nothing else on the Peer changes. A managed prefix that is on another Peer is moved to the Peer of the route.

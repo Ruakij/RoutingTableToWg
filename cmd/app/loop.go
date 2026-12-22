@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"syscall"
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
 
@@ -66,8 +68,101 @@ func subscribeRoutesWith(forceBufferSize bool) (<-chan netlink.RouteUpdate, chan
 	return updates, done, nil
 }
 
+// subscribeChanges subscribes to everything that can change the routes: the route
+// updates and the changes which remove routes without one, see subscribeLinks.
+// Closing done ends the subscription.
+func subscribeChanges() (<-chan netlink.RouteUpdate, <-chan int, chan struct{}, error) {
+	routes, done, err := subscribeRoutes()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	links, err := subscribeLinks(done)
+	if err != nil {
+		close(done)
+		return nil, nil, nil, err
+	}
+	return routes, links, done, nil
+}
+
+// subscribeLinks subscribes to changes of links and nexthop objects. The kernel
+// removes IPv4 routes when a link goes down or a nexthop is deleted and sends no
+// route update for them. The channel gets the index of the changed link, for a
+// nexthop the one of its link and 0 if there is no single one. It is closed when
+// the subscription ends, closing done does that.
+func subscribeLinks(done <-chan struct{}) (<-chan int, error) {
+	socket, err := nl.Subscribe(unix.NETLINK_ROUTE, unix.RTNLGRP_LINK, unix.RTNLGRP_NEXTHOP)
+	if err != nil {
+		return nil, err
+	}
+	if err := socket.SetReceiveBufferSize(subscribeBufferSize, false); err != nil {
+		socket.Close()
+		return nil, err
+	}
+	go func() {
+		<-done
+		socket.Close()
+	}()
+
+	changes := make(chan int, updatesQueueSize)
+	go func() {
+		defer close(changes)
+		for {
+			messages, from, err := socket.Receive()
+			if err != nil {
+				select {
+				case <-done: // closing the socket makes the receive fail
+				default:
+					logger.Warn.Printf("Link-subscription: %s", err)
+				}
+				return
+			}
+			if from.Pid != nl.PidKernel {
+				continue
+			}
+
+			for _, message := range messages {
+				var index int
+				switch message.Header.Type {
+				case unix.RTM_NEWLINK, unix.RTM_DELLINK:
+					index = int(nl.DeserializeIfInfomsg(message.Data).Index)
+				case unix.RTM_NEWNEXTHOP, unix.RTM_DELNEXTHOP:
+					index = nexthopLink(message)
+				default:
+					continue
+				}
+				select {
+				case changes <- index:
+				case <-done:
+					return
+				}
+			}
+		}
+	}()
+	return changes, nil
+}
+
+// nexthopLink returns the index of the link of a nexthop object. It is 0 for a
+// group, which has none, and for a replaced object, which may have been on
+// another link before without a route update telling.
+func nexthopLink(message syscall.NetlinkMessage) int {
+	if message.Header.Flags&unix.NLM_F_REPLACE != 0 || len(message.Data) < unix.SizeofNhmsg {
+		return 0
+	}
+	attributes, err := nl.ParseRouteAttr(message.Data[unix.SizeofNhmsg:])
+	if err != nil {
+		return 0
+	}
+	for _, attribute := range attributes {
+		if attribute.Attr.Type == unix.NHA_OIF && len(attribute.Value) >= 4 {
+			return int(nl.NativeEndian().Uint32(attribute.Value))
+		}
+	}
+	return 0
+}
+
 // run reconciles until the context ends. A reconcile happens
 //   - after route updates of the interface, debounced,
+//   - after changes of the interface or of its nexthop objects, debounced,
 //   - every periodic if it is set,
 //   - after (re)subscribing, as updates may have been missed,
 //   - after a failure, with backoff.
@@ -81,6 +176,7 @@ func (s *syncer) run(ctx context.Context, periodic time.Duration) {
 
 	var (
 		updates <-chan netlink.RouteUpdate // nil without subscription
+		links   <-chan int
 		done    chan struct{}
 
 		// dirty: the state has to be reconciled
@@ -107,9 +203,23 @@ func (s *syncer) run(ctx context.Context, periodic time.Duration) {
 		if done != nil {
 			close(done)
 		}
-		updates, done = nil, nil
+		updates, links, done = nil, nil, nil
 	}
 	defer unsubscribe()
+	lost := func() {
+		unsubscribe()
+		delay := subscribeBackoff.next()
+		logger.Warn.Printf("Route-subscription closed, resubscribing in %s", delay)
+		resubscribe.Reset(delay)
+	}
+	changed := func(ours bool) {
+		if ours {
+			trigger()
+		} else {
+			recheck = true
+			arm()
+		}
+	}
 
 	for {
 		select {
@@ -118,7 +228,7 @@ func (s *syncer) run(ctx context.Context, periodic time.Duration) {
 
 		case <-resubscribe.C:
 			var err error
-			updates, done, err = s.subscribe()
+			updates, links, done, err = s.subscribe()
 			if err != nil {
 				delay := subscribeBackoff.next()
 				logger.Error.Printf("Couldn't subscribe to route-changes, retrying in %s: %s", delay, err)
@@ -130,19 +240,17 @@ func (s *syncer) run(ctx context.Context, periodic time.Duration) {
 
 		case update, ok := <-updates:
 			if !ok {
-				unsubscribe()
-				delay := subscribeBackoff.next()
-				logger.Warn.Printf("Route-subscription closed, resubscribing in %s", delay)
-				resubscribe.Reset(delay)
+				lost()
 				continue
 			}
+			changed(s.watches(update.Route))
 
-			if s.watches(update.Route) {
-				trigger()
-			} else {
-				recheck = true
-				arm()
+		case index, ok := <-links:
+			if !ok {
+				lost()
+				continue
 			}
+			changed(index == 0 || index == s.ifindex)
 
 		case <-ticks:
 			logger.Info.Printf("Periodically syncing all routes")

@@ -1,7 +1,7 @@
 //go:build linux && integration
 
 // Needs root, the wireguard kernel module, the wg tool (wireguard-tools-wg on Alpine) and ip
-// (BusyBox on Alpine is enough), run it in a privileged container:
+// of iproute2, BusyBox cannot handle nexthops. Run it in a privileged container:
 //
 //	go test -tags integration ./cmd/app
 package main
@@ -152,6 +152,13 @@ func (e *env) expect(step string, a, b []string) {
 }
 
 // settle gives the syncer time to react to something that must not change anything.
+func ip(t *testing.T, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+		t.Fatalf("ip %v: %v: %s", args, err, out)
+	}
+}
+
 func settle() { time.Sleep(4 * debounce) }
 
 func TestSyncIntegration(t *testing.T) {
@@ -196,10 +203,10 @@ func TestSyncIntegration(t *testing.T) {
 		cut           = make(chan struct{}, 1)
 	)
 	s := newSyncer(wgName, FilterOptions{Table: -1, Protocol: -1}, make(reconcile.Set), client)
-	s.subscribe = func() (<-chan netlink.RouteUpdate, chan struct{}, error) {
-		updates, done, err := subscribeRoutes()
+	s.subscribe = func() (<-chan netlink.RouteUpdate, <-chan int, chan struct{}, error) {
+		updates, links, done, err := subscribeChanges()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		subscriptions.Add(1)
 
@@ -217,7 +224,7 @@ func TestSyncIntegration(t *testing.T) {
 				}
 			}
 		}()
-		return out, done, nil
+		return out, links, done, nil
 	}
 
 	// t.Context() ends before the cleanup functions are called
@@ -423,6 +430,31 @@ func TestSyncIntegration(t *testing.T) {
 		e.expect("others are removed", base, baseB)
 	})
 
+	// The kernel removes routes in both cases without a route update
+
+	t.Run("route removed with its nexthop object", func(t *testing.T) {
+		e.t = t
+		ip(t, "nexthop", "add", "id", "1", "via", "10.200.0.1", "dev", wgName)
+		ip(t, "route", "add", "203.0.113.0/24", "nhid", "1")
+		e.expect("added", append([]string{"203.0.113.0/24"}, base...), baseB)
+
+		ip(t, "nexthop", "del", "id", "1")
+		e.expect("removed", base, baseB)
+	})
+
+	t.Run("routes removed by the link going down", func(t *testing.T) {
+		e.t = t
+		// An MTU below 1280 turns IPv6 off, which would announce the change otherwise
+		ip(t, "link", "set", wgName, "mtu", "1200")
+		check(t, netlink.RouteAdd(e.route(link, "203.0.113.0/24", "10.200.0.1", 0)))
+		e.expect("added", append([]string{"203.0.113.0/24"}, base...), baseB)
+		settle()
+
+		check(t, netlink.LinkSetDown(link))
+		e.expect("removed", base, baseB)
+		check(t, netlink.LinkSetUp(link))
+	})
+
 	t.Run("recreated interface", func(t *testing.T) {
 		e.t = t
 		check(t, netlink.RouteAdd(e.route(link, "203.0.113.0/24", "10.200.0.1", 0)))
@@ -434,6 +466,46 @@ func TestSyncIntegration(t *testing.T) {
 		check(t, netlink.RouteAdd(e.route(link, "198.18.0.0/24", "10.201.0.1", 0)))
 		e.expect("new interface follows its routes", append([]string{"203.0.113.0/24"}, base...), append([]string{"198.18.0.0/24"}, baseB...))
 	})
+}
+
+// The kernel removes routes with their nexthop objects, so it matters which link one belongs to.
+func TestNexthopChangesNameTheirLink(t *testing.T) {
+	const name = "nhtest"
+	check(t, netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}))
+	link, err := netlink.LinkByName(name)
+	check(t, err)
+	t.Cleanup(func() { check(t, netlink.LinkDel(link)) })
+	check(t, netlink.LinkSetUp(link))
+	settle()
+
+	done := make(chan struct{})
+	defer close(done)
+	changes, err := subscribeLinks(done)
+	check(t, err)
+
+	expect := func(want int, args ...string) {
+		t.Helper()
+		ip(t, args...)
+		select {
+		case got := <-changes:
+			if got != want {
+				t.Errorf("ip %v: got link %d, want %d", args, got, want)
+			}
+		case <-time.After(time.Second):
+			t.Errorf("ip %v: no change", args)
+		}
+		settle()
+		for len(changes) > 0 {
+			<-changes
+		}
+	}
+	index := link.Attrs().Index
+	expect(index, "nexthop", "add", "id", "9", "dev", name)
+	// It may have been on another link before
+	expect(0, "nexthop", "replace", "id", "9", "dev", name)
+	expect(0, "nexthop", "add", "id", "10", "group", "9")
+	expect(0, "nexthop", "del", "id", "10")
+	expect(index, "nexthop", "del", "id", "9")
 }
 
 // Removing a prefix must not interrupt the traffic of the other AllowedIPs of the peer. A send
