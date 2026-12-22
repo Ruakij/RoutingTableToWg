@@ -99,17 +99,23 @@ func ipNets(t *testing.T, list ...string) []net.IPNet {
 	return out
 }
 
-// fakeWg records the writes. Writes touching a peer in fail return an error.
+// fakeWg records the writes. The writes with a number in failWrite and the ones
+// touching a peer in fail return an error.
 type fakeWg struct {
 	device  *wgtypes.Device
 	configs []wgtypes.Config
 	fail    map[wgtypes.Key]bool
+
+	failWrite map[int]bool
 }
 
 func (f *fakeWg) Device(string) (*wgtypes.Device, error) { return f.device, nil }
 
 func (f *fakeWg) ConfigureDevice(_ string, cfg wgtypes.Config) error {
 	f.configs = append(f.configs, cfg)
+	if f.failWrite[len(f.configs)] {
+		return errors.New("rejected")
+	}
 	for _, peer := range cfg.Peers {
 		if f.fail[peer.PublicKey] {
 			return errors.New("rejected")
@@ -142,63 +148,102 @@ func TestWritable(t *testing.T) {
 	}
 }
 
-func TestRemoveLeavesPeerWithUnwritableEntryAlone(t *testing.T) {
+// discarded checks that a write moves AllowedIPs to a new peer and deletes it again,
+// and returns them.
+func discarded(t *testing.T, cfg wgtypes.Config) []string {
+	t.Helper()
+	if len(cfg.Peers) != 2 || cfg.ReplacePeers {
+		t.Fatalf("want a temporary peer and its removal: %+v", cfg)
+	}
+	add, drop := cfg.Peers[0], cfg.Peers[1]
+	if add.PublicKey == keyA || add.PublicKey == keyB || add.PublicKey != drop.PublicKey || add.Remove || !drop.Remove {
+		t.Fatalf("existing peers must not be written: %+v", cfg)
+	}
+	var out []string
+	for _, n := range add.AllowedIPs {
+		out = append(out, n.String())
+	}
+	return out
+}
+
+func TestRemoveDoesNotWriteTheListOfThePeer(t *testing.T) {
 	fake := &fakeWg{device: &wgtypes.Device{Peers: []wgtypes.Peer{
-		{PublicKey: keyA, AllowedIPs: ipNets(t, "10.200.0.0/24", "::ffff:10.0.0.0/104", "fd00:200::/64", "203.0.113.0/24")},
+		{PublicKey: keyA, AllowedIPs: ipNets(t, "10.200.0.0/24", "::ffff:10.0.0.0/104", "203.0.113.0/24")},
 		{PublicKey: keyB, AllowedIPs: ipNets(t, "10.201.0.0/24", "198.51.100.0/24")},
 	}}}
 	s := newSyncer("wg0", FilterOptions{}, nil, fake)
 
-	result, err := s.remove([]reconcile.Change{
-		{Peer: keyA, Remove: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}},
+	err := s.remove([]reconcile.Change{
+		// 198.18.0.0/24 has moved away from A since planning, so it stays where it is
+		{Peer: keyA, Remove: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/24"), netip.MustParsePrefix("203.0.113.0/24")}},
 		{Peer: keyB, Remove: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if len(fake.configs) != 1 || len(fake.configs[0].Peers) != 1 || fake.configs[0].Peers[0].PublicKey != keyB {
-		t.Fatalf("only peer B may be written: %+v", fake.configs)
+	if len(fake.configs) != 2 {
+		t.Fatalf("want a write per peer, got %d", len(fake.configs))
 	}
-	peer := fake.configs[0].Peers[0]
-	if !peer.ReplaceAllowedIPs || !peer.UpdateOnly || len(peer.AllowedIPs) != 1 || peer.AllowedIPs[0].String() != "10.201.0.0/24" {
-		t.Errorf("wrong write for peer B: %+v", peer)
-	}
-
-	if _, kept := result.kept[netip.MustParsePrefix("203.0.113.0/24")]; !kept || len(result.kept) != 1 {
-		t.Errorf("kept = %v", result.kept)
-	}
-	if len(result.warnings) != 1 || !strings.Contains(result.warnings[0], "::ffff:10.0.0.0/104") ||
-		!strings.Contains(result.warnings[0], "203.0.113.0/24") {
-		t.Errorf("warnings = %q", result.warnings)
+	for i, want := range []string{"203.0.113.0/24", "198.51.100.0/24"} {
+		if got := discarded(t, fake.configs[i]); !slices.Equal(got, []string{want}) {
+			t.Errorf("write %d: got %v, want %s", i, got, want)
+		}
 	}
 }
 
-func TestRemoveWritesEachPeerOnItsOwn(t *testing.T) {
+// Every write has to be a single netlink message, so wgctrl must not split it.
+func TestRemoveSplitsBigRemovals(t *testing.T) {
+	var (
+		allowed []net.IPNet
+		remove  []netip.Prefix
+	)
+	for i := range 600 {
+		prefix := netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 64, byte(i / 256), byte(i)}), 32)
+		remove = append(remove, prefix)
+		allowed = append(allowed, reconcile.ToIPNet(prefix))
+	}
+	fake := &fakeWg{device: &wgtypes.Device{Peers: []wgtypes.Peer{{PublicKey: keyA, AllowedIPs: allowed}}}}
+	s := newSyncer("wg0", FilterOptions{}, nil, fake)
+
+	if err := s.remove([]reconcile.Change{{Peer: keyA, Remove: remove}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var sizes []int
+	for _, cfg := range fake.configs {
+		sizes = append(sizes, len(discarded(t, cfg)))
+	}
+	if want := []int{256, 256, 88}; !slices.Equal(sizes, want) {
+		t.Errorf("sizes = %v, want %v", sizes, want)
+	}
+}
+
+func TestRemoveDeletesTheTemporaryPeerAfterAFailure(t *testing.T) {
 	fake := &fakeWg{
 		device: &wgtypes.Device{Peers: []wgtypes.Peer{
-			{PublicKey: keyA, AllowedIPs: ipNets(t, "10.200.0.0/24", "203.0.113.0/24")},
-			{PublicKey: keyB, AllowedIPs: ipNets(t, "10.201.0.0/24", "198.51.100.0/24")},
+			{PublicKey: keyA, AllowedIPs: ipNets(t, "203.0.113.0/24")},
+			{PublicKey: keyB, AllowedIPs: ipNets(t, "198.51.100.0/24")},
 		}},
-		fail: map[wgtypes.Key]bool{keyA: true},
+		failWrite: map[int]bool{1: true},
 	}
 	s := newSyncer("wg0", FilterOptions{}, nil, fake)
 
-	_, err := s.remove([]reconcile.Change{
+	err := s.remove([]reconcile.Change{
 		{Peer: keyA, Remove: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}},
 		{Peer: keyB, Remove: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}},
 	})
 	if err == nil || !strings.Contains(err.Error(), keyA.String()) {
 		t.Errorf("error = %v, want one naming peer A", err)
 	}
-	if len(fake.configs) != 2 {
-		t.Fatalf("want a write per peer, got %d", len(fake.configs))
+	if len(fake.configs) != 3 {
+		t.Fatalf("want the failed write, its cleanup and the one of peer B, got %d", len(fake.configs))
 	}
-	for _, cfg := range fake.configs {
-		if len(cfg.Peers) != 1 {
-			t.Errorf("a write must touch one peer: %+v", cfg)
-		}
+	temp := fake.configs[0].Peers[0].PublicKey
+	if cleanup := fake.configs[1].Peers; len(cleanup) != 1 || cleanup[0].PublicKey != temp || !cleanup[0].Remove {
+		t.Errorf("temporary peer is not deleted: %+v", cleanup)
 	}
+	discarded(t, fake.configs[2])
 }
 
 func TestCommitStartsEvenIfApplyFails(t *testing.T) {
@@ -218,32 +263,6 @@ func TestCommitStartsEvenIfApplyFails(t *testing.T) {
 	}
 	if _, ok := s.managed[prefix]; !ok {
 		t.Errorf("what the plan took over must stay managed: %v", s.managed)
-	}
-}
-
-func TestCommitKeepsPrefixManagedThatCannotBeRemoved(t *testing.T) {
-	fake := &fakeWg{device: &wgtypes.Device{Peers: []wgtypes.Peer{
-		{PublicKey: keyA, AllowedIPs: ipNets(t, "::ffff:10.0.0.0/104", "203.0.113.0/24")},
-	}}}
-	s := newSyncer("wg0", FilterOptions{}, nil, fake)
-	prefix := netip.MustParsePrefix("203.0.113.0/24")
-	s.managed[prefix] = struct{}{}
-
-	err := s.commit(reconcile.Plan{
-		Changes: []reconcile.Change{{Peer: keyA, Remove: []netip.Prefix{prefix}}},
-		Managed: make(reconcile.Set),
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := s.managed[prefix]; !ok {
-		t.Errorf("the removal has to be tried again later: %v", s.managed)
-	}
-	if len(fake.configs) != 0 {
-		t.Errorf("nothing may be written: %+v", fake.configs)
-	}
-	if len(s.warned) != 1 {
-		t.Errorf("want one warning, got %v", s.warned)
 	}
 }
 

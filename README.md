@@ -146,5 +146,4 @@ The program only removes prefixes it manages. These are the prefixes it added be
 
 - Failing calls to Wireguard or netlink (also a missing interface) are logged and retried after 1s, doubling up to 30s. The program only exits on invalid configuration at start, or on `SIGINT` / `SIGTERM`.
 - When the subscription to route changes breaks (e.g. a burst overflows its buffer), it is renewed and everything is synced.
-- Wireguard can only replace the whole list of AllowedIPs of a Peer. Removing prefixes reads the list right before writing it, but changes to the same Peer by other tools within these milliseconds can be lost. Adding prefixes has no such window.
-- The library used to configure Wireguard (wgctrl) cannot write an IPv4-mapped IPv6 AllowedIP such as `::ffff:10.0.0.0/104`: the kernel rejects it, and replacing the list would lose it and all entries after it. Removals on a Peer having one are skipped: the prefixes stay, with a warning, until the entry is gone.
+- Replacing the list of AllowedIPs of a Peer drops its traffic while the list is refilled. To remove prefixes, they are moved to a temporary Peer with a random key, which is deleted in the same request. The other AllowedIPs are not touched. A prefix that another tool moves to another Peer within the milliseconds between reading the Peers and removing it is removed from that Peer.

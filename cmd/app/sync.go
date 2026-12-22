@@ -101,17 +101,15 @@ func (s *syncer) commit(plan reconcile.Plan, notes []string) error {
 	// applying fails: the managed set below covers what the plan took over.
 	s.started = true
 
-	result, err := s.apply(plan)
-	s.warn(slices.Concat(notes, warnings(plan), result.warnings))
+	err := s.apply(plan)
+	s.warn(slices.Concat(notes, warnings(plan)))
 	if err != nil {
 		// It is unknown how far the plan got, so keep what may belong to us
 		maps.Copy(s.managed, plan.Managed)
-		maps.Copy(s.managed, result.kept)
 		return err
 	}
 
 	s.managed = plan.Managed
-	maps.Copy(s.managed, result.kept)
 	return nil
 }
 
@@ -129,17 +127,8 @@ func (s *syncer) observe(index int) {
 	s.known = index
 }
 
-// outcome of applying a plan, besides the error
-type outcome struct {
-	// warnings about changes that were not made
-	warnings []string
-
-	// kept are the prefixes that were to be removed and are still there. They stay managed.
-	kept reconcile.Set
-}
-
 // apply writes the changes of the plan to the wg-interface.
-func (s *syncer) apply(plan reconcile.Plan) (outcome, error) {
+func (s *syncer) apply(plan reconcile.Plan) error {
 	// Adding a prefix to a peer takes it from the one having it. Only the new
 	// prefixes are sent, so nothing else on the peer is touched.
 	var add wgtypes.Config
@@ -155,7 +144,7 @@ func (s *syncer) apply(plan reconcile.Plan) (outcome, error) {
 	}
 	if len(add.Peers) > 0 {
 		if err := s.wg.ConfigureDevice(s.iface, add); err != nil {
-			return outcome{}, fmt.Errorf("error adding to wg-device '%s': %w", s.iface, err)
+			return fmt.Errorf("error adding to wg-device '%s': %w", s.iface, err)
 		}
 		for _, change := range plan.Changes {
 			for _, prefix := range change.Add {
@@ -167,62 +156,66 @@ func (s *syncer) apply(plan reconcile.Plan) (outcome, error) {
 	return s.remove(plan.Changes)
 }
 
-// remove deletes prefixes from their peers. WireGuard can only replace the
-// whole list, so it is read right before to keep the window for changes made
-// by others small.
-//
-// The kernel drops the list first and then inserts the new entries one by one,
-// until one is rejected. A list that cannot be written back completely would
-// lose the entries from the rejected one on, so such a peer is left alone.
-// Every peer is written on its own, so a failing one does not stop the others.
-func (s *syncer) remove(changes []reconcile.Change) (outcome, error) {
-	result := outcome{kept: make(reconcile.Set)}
+// maxWriteIPs is the most AllowedIPs wgctrl sends in one netlink message. A bigger
+// write is split, which would leave the temporary peer of discard in place in between.
+const maxWriteIPs = 256
+
+// remove deletes prefixes from their peers. The peers are read right before, so a
+// prefix that has moved to another peer in the meantime stays there.
+func (s *syncer) remove(changes []reconcile.Change) error {
 	if !slices.ContainsFunc(changes, func(c reconcile.Change) bool { return len(c.Remove) > 0 }) {
-		return result, nil
+		return nil
 	}
 
 	device, err := s.wg.Device(s.iface)
 	if err != nil {
-		return result, fmt.Errorf("couldn't get wg-interface '%s': %w", s.iface, err)
+		return fmt.Errorf("couldn't get wg-interface '%s': %w", s.iface, err)
 	}
-	current := make(map[wgtypes.Key][]net.IPNet)
-	for _, peer := range device.Peers {
-		current[peer.PublicKey] = peer.AllowedIPs
+	current := make(map[wgtypes.Key][]netip.Prefix)
+	for _, peer := range toPeers(device) {
+		current[peer.Key] = peer.AllowedIPs
 	}
 
 	var errs []error
 	for _, change := range changes {
-		allowed := current[change.Peer]
-		left := withoutPrefixes(allowed, change.Remove)
-		if len(left) == len(allowed) { // gone already, or the peer is
-			continue
-		}
-
-		if i := slices.IndexFunc(left, func(n net.IPNet) bool { return !writable(n) }); i >= 0 {
-			result.warnings = append(result.warnings, fmt.Sprintf(
-				"Peer %s has the AllowedIP %s, which cannot be written back to Wireguard, so %v stay on the peer",
-				change.Peer, prefixString(left[i]), change.Remove))
-			for _, prefix := range change.Remove {
-				result.kept[prefix] = struct{}{}
+		present := slices.DeleteFunc(slices.Clone(change.Remove), func(prefix netip.Prefix) bool {
+			return !slices.Contains(current[change.Peer], prefix)
+		})
+		for chunk := range slices.Chunk(present, maxWriteIPs) {
+			if err := s.discard(toIPNets(chunk)); err != nil {
+				errs = append(errs, fmt.Errorf("error removing from peer %s of wg-device '%s': %w", change.Peer, s.iface, err))
+				break
 			}
-			continue
-		}
-
-		err := s.wg.ConfigureDevice(s.iface, wgtypes.Config{Peers: []wgtypes.PeerConfig{{
-			PublicKey:         change.Peer,
-			UpdateOnly:        true,
-			ReplaceAllowedIPs: true,
-			AllowedIPs:        left,
-		}}})
-		if err != nil {
-			errs = append(errs, fmt.Errorf("error removing from peer %s of wg-device '%s': %w", change.Peer, s.iface, err))
-			continue
-		}
-		for _, prefix := range change.Remove {
-			logger.Info.Printf("[-] %s from peer %s", prefix, change.Peer)
+			for _, prefix := range chunk {
+				logger.Info.Printf("[-] %s from peer %s", prefix, change.Peer)
+			}
 		}
 	}
-	return result, errors.Join(errs...)
+	return errors.Join(errs...)
+}
+
+// discard removes AllowedIPs from whichever peer has them.
+//
+// Replacing the list of that peer would drop the traffic of all its prefixes while
+// the kernel refills it. Instead the prefixes are moved to a new peer, which is
+// deleted in the same request, so nothing else is touched.
+func (s *syncer) discard(allowed []net.IPNet) error {
+	key, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		return err
+	}
+	temp := key.PublicKey()
+	drop := wgtypes.PeerConfig{PublicKey: temp, Remove: true}
+
+	err = s.wg.ConfigureDevice(s.iface, wgtypes.Config{Peers: []wgtypes.PeerConfig{
+		{PublicKey: temp, AllowedIPs: allowed},
+		drop,
+	}})
+	if err != nil {
+		// The kernel stops at the first error, so the peer may be there
+		return errors.Join(err, s.wg.ConfigureDevice(s.iface, wgtypes.Config{Peers: []wgtypes.PeerConfig{drop}}))
+	}
+	return nil
 }
 
 // linkChanged tells if the interface is another one than at the last reconcile.

@@ -98,8 +98,8 @@ func TestToPeersMatchesDefaultRoute(t *testing.T) {
 	}
 }
 
-// A prefix that is IPv6 for WireGuard must not turn into an IPv4 one on the way back.
-func TestRemovalKeepsOtherEntriesAsTheyAre(t *testing.T) {
+// A prefix that is IPv6 for WireGuard must not turn into an IPv4 one.
+func TestToPeersKeepsTheFamily(t *testing.T) {
 	mapped := net.IPNet{IP: net.ParseIP("::ffff:0:0"), Mask: net.CIDRMask(96, 128)}
 	v4Default := net.IPNet{IP: net.IP{0, 0, 0, 0}, Mask: net.CIDRMask(0, 32)}
 	other := net.IPNet{IP: net.IP{10, 1, 2, 0}, Mask: net.CIDRMask(24, 32)}
@@ -109,20 +109,6 @@ func TestRemovalKeepsOtherEntriesAsTheyAre(t *testing.T) {
 	wantPrefixes := []netip.Prefix{netip.MustParsePrefix("::ffff:0.0.0.0/96"), netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("10.1.2.0/24")}
 	if got := toPeers(device)[0].AllowedIPs; !slices.Equal(got, wantPrefixes) {
 		t.Fatalf("got %v, want %v", got, wantPrefixes)
-	}
-
-	got := withoutPrefixes(list, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("203.0.113.0/24")})
-	want := []net.IPNet{mapped, other}
-	if len(got) != len(want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	for i := range want {
-		if !got[i].IP.Equal(want[i].IP) || len(got[i].IP) != len(want[i].IP) || !slices.Equal(got[i].Mask, want[i].Mask) {
-			t.Errorf("entry %d: got %v, want %v", i, got[i], want[i])
-		}
-	}
-	if len(list) != 3 {
-		t.Errorf("input was modified: %v", list)
 	}
 }
 

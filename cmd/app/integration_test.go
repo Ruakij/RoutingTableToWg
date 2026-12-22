@@ -7,7 +7,10 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"net"
+	"net/netip"
 	"os/exec"
 	"slices"
 	"strings"
@@ -375,39 +378,30 @@ func TestSyncIntegration(t *testing.T) {
 		e.expect("restored", base, baseB)
 	})
 
-	t.Run("peer with an entry wgctrl cannot write is left alone", func(t *testing.T) {
+	t.Run("an entry wgctrl cannot write survives a removal", func(t *testing.T) {
 		e.t = t
 		// wgctrl sends IPv4-mapped IPv6 as IPv4 with a mask too long for it, and
-		// the kernel then drops this entry and all after it when replacing the list
+		// the kernel would drop this entry and all after it when replacing the list
 		const mapped = "::ffff:10.0.0.0/104"
-		wgSet := func(list ...string) {
-			t.Helper()
-			out, err := exec.Command("wg", "set", wgName, "peer", e.keyA.String(), "allowed-ips", strings.Join(list, ",")).CombinedOutput()
-			if err != nil {
-				t.Fatalf("wg set: %v: %s", err, out)
-			}
-		}
 		ours := "203.0.113.0/24"
 
 		route := e.route(link, ours, "10.200.0.1", 0)
 		check(t, netlink.RouteAdd(route))
 		e.expect("added", append([]string{ours}, base...), baseB)
 
-		wgSet(append([]string{ours, mapped}, base...)...)
-		stuck := append([]string{ours, mapped}, base...)
-		e.expect("entry set", stuck, baseB)
+		out, err := exec.Command("wg", "set", wgName, "peer", e.keyA.String(), "allowed-ips",
+			strings.Join(append([]string{ours, mapped}, base...), ",")).CombinedOutput()
+		if err != nil {
+			t.Fatalf("wg set: %v: %s", err, out)
+		}
+		e.expect("entry set", append([]string{ours, mapped}, base...), baseB)
 
 		check(t, netlink.RouteDel(route))
-		settle()
-		e.expect("nothing lost", stuck, baseB)
+		e.expect("removed, the entry stays", append([]string{mapped}, base...), baseB)
 
-		// Once the entry is gone the removal goes through, also when nothing else triggers it
-		wgSet(append([]string{ours}, base...)...)
-		other := e.route(link, "198.18.0.0/24", "10.200.0.1", 0)
-		check(t, netlink.RouteAdd(other))
-		e.expect("removed once possible", append([]string{"198.18.0.0/24"}, base...), baseB)
-
-		check(t, netlink.RouteDel(other))
+		check(t, e.client.ConfigureDevice(wgName, wgtypes.Config{Peers: []wgtypes.PeerConfig{
+			{PublicKey: e.keyA, UpdateOnly: true, ReplaceAllowedIPs: true, AllowedIPs: cidrs(base...)},
+		}}))
 		e.expect("restored", base, baseB)
 	})
 
@@ -440,4 +434,68 @@ func TestSyncIntegration(t *testing.T) {
 		check(t, netlink.RouteAdd(e.route(link, "198.18.0.0/24", "10.201.0.1", 0)))
 		e.expect("new interface follows its routes", append([]string{"203.0.113.0/24"}, base...), append([]string{"198.18.0.0/24"}, baseB...))
 	})
+}
+
+// Removing a prefix must not interrupt the traffic of the other AllowedIPs of the peer. A send
+// fails with ENOKEY while no peer has the destination.
+func TestRemoveDoesNotInterruptTraffic(t *testing.T) {
+	client, err := wgctrl.New()
+	check(t, err)
+	t.Cleanup(func() { client.Close() })
+	e := &env{t: t, client: client, priv: mustKey(t), keyA: mustKey(t).PublicKey(), keyB: mustKey(t).PublicKey()}
+
+	// Many other prefixes make refilling the list of the peer take long enough to be seen
+	var others []string
+	for i := range 200 {
+		others = append(others, fmt.Sprintf("100.64.%d.%d/32", i/256, i%256))
+	}
+	link := e.createWg(others...)
+	t.Cleanup(func() { check(t, netlink.LinkDel(link)) })
+	check(t, client.ConfigureDevice(wgName, wgtypes.Config{Peers: []wgtypes.PeerConfig{
+		{PublicKey: e.keyA, UpdateOnly: true, Endpoint: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}},
+	}}))
+
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(10, 200, 0, 1), Port: 9})
+	check(t, err)
+	var (
+		stop         atomic.Bool
+		sent, noPeer int
+	)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for !stop.Load() {
+			_, err := conn.Write([]byte("x"))
+			sent++
+			if errors.Is(err, unix.ENOKEY) {
+				noPeer++
+			}
+		}
+	}()
+
+	s := newSyncer(wgName, FilterOptions{Table: -1, Protocol: -1}, make(reconcile.Set), client)
+	const unrelated = "198.18.0.0/24"
+	for range 100 {
+		check(t, client.ConfigureDevice(wgName, wgtypes.Config{Peers: []wgtypes.PeerConfig{
+			{PublicKey: e.keyA, UpdateOnly: true, AllowedIPs: cidrs(unrelated)},
+		}}))
+		check(t, s.commit(reconcile.Plan{Changes: []reconcile.Change{
+			{Peer: e.keyA, Remove: []netip.Prefix{netip.MustParsePrefix(unrelated)}},
+		}}, nil))
+	}
+	stop.Store(true)
+	<-finished
+	check(t, conn.Close())
+
+	if noPeer != 0 {
+		t.Errorf("%d of %d sends found no peer", noPeer, sent)
+	}
+	device, err := client.Device(wgName)
+	check(t, err)
+	if len(device.Peers) != 2 {
+		t.Errorf("want the 2 peers, got %d", len(device.Peers))
+	}
+	if got, want := len(e.allowed()[e.keyA]), len(others)+2; got != want {
+		t.Errorf("peer A has %d AllowedIPs, want %d", got, want)
+	}
 }

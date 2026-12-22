@@ -3,7 +3,6 @@ package main
 import (
 	"net"
 	"net/netip"
-	"slices"
 
 	"git.ruekov.eu/ruakij/routingtabletowg/lib/reconcile"
 
@@ -78,26 +77,10 @@ func toIPNets(prefixes []netip.Prefix) []net.IPNet {
 	return ipNets
 }
 
-// withoutPrefixes returns the list without the entries equal to one of the prefixes.
-// The others are returned as they are, so nothing gets rewritten into another form.
-func withoutPrefixes(list []net.IPNet, drop []netip.Prefix) []net.IPNet {
-	return slices.DeleteFunc(slices.Clone(list), func(n net.IPNet) bool {
-		prefix, ok := reconcile.PrefixFromIPNet(n)
-		return ok && slices.Contains(drop, prefix)
-	})
-}
-
 // writable tells if wgctrl sends the entry to the kernel as it is. wgctrl takes
 // every IP with a 4 byte form for IPv4, so an IPv4-mapped IPv6 entry such as
 // ::ffff:10.0.0.0/104 goes out as IPv4 with a mask too long for it and is rejected.
 func writable(n net.IPNet) bool {
 	_, bits := n.Mask.Size()
 	return bits != 128 || n.IP.To4() == nil
-}
-
-func prefixString(n net.IPNet) string {
-	if prefix, ok := reconcile.PrefixFromIPNet(n); ok {
-		return prefix.String()
-	}
-	return n.String()
 }
